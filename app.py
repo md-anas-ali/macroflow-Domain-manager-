@@ -108,10 +108,31 @@ def probe(url, timeout=15):
     return "offline"
 
 
+def norm(d):
+    d = (d or "").strip().lower().rstrip("/")
+    for p in ("https://", "http://"):
+        if d.startswith(p):
+            d = d[len(p):]
+    return d
+
+
+def migrate_urls():
+    """আগে URL ঘরে দেওয়া Link এখন Domain তালিকায় যাবে (একবারই চলে, Data হারায় না)।"""
+    for f in run("SELECT id,url FROM flows WHERE url<>''", fetch="all"):
+        ds = run("SELECT domain,role FROM domains WHERE flow_id=?", (f["id"],), fetch="all")
+        if norm(f["url"]) not in [norm(d["domain"]) for d in ds]:
+            role = "backup" if any(d["role"] == "primary" for d in ds) else "primary"
+            run("INSERT INTO domains(flow_id,domain,role) VALUES(?,?,?)", (f["id"], f["url"], role))
+        run("UPDATE flows SET url='' WHERE id=?", (f["id"],))
+
+
+migrate_urls()
+
+
 # ---------- API ----------
 @app.get("/api/flows")
 def get_flows():
-    fl = run("SELECT id,name,url FROM flows ORDER BY id", fetch="all")
+    fl = run("SELECT id,name FROM flows ORDER BY id", fetch="all")
     ds = run("SELECT id,flow_id,domain,role FROM domains "
              "ORDER BY CASE WHEN role='primary' THEN 0 ELSE 1 END, id", fetch="all")
     for f in fl:
@@ -122,20 +143,20 @@ def get_flows():
 @app.post("/api/flows")
 def add_flow():
     d = request.get_json(force=True, silent=True) or {}
-    name, url = clean(d.get("name")), clean(d.get("url"))
-    if not name or not url:
-        return err("Name and URL are required")
-    run("INSERT INTO flows(name,url) VALUES(?,?)", (name, url), insert=True)
+    name = clean(d.get("name"))
+    if not name:
+        return err("Name is required")
+    run("INSERT INTO flows(name,url) VALUES(?,?)", (name, ""), insert=True)
     return jsonify(ok=True)
 
 
 @app.put("/api/flows/<int:fid>")
 def edit_flow(fid):
     d = request.get_json(force=True, silent=True) or {}
-    name, url = clean(d.get("name")), clean(d.get("url"))
-    if not name or not url:
-        return err("Name and URL are required")
-    run("UPDATE flows SET name=?, url=? WHERE id=?", (name, url, fid))
+    name = clean(d.get("name"))
+    if not name:
+        return err("Name is required")
+    run("UPDATE flows SET name=? WHERE id=?", (name, fid))
     return jsonify(ok=True)
 
 
@@ -183,13 +204,10 @@ def del_domain(did):
 
 @app.get("/api/status")
 def status():
-    fl = run("SELECT id,url FROM flows", fetch="all")
     ds = run("SELECT id,domain FROM domains", fetch="all")
     with ThreadPoolExecutor(24) as ex:
-        fres = list(ex.map(lambda f: probe(f["url"]), fl))
-        dres = list(ex.map(lambda d: probe(d["domain"]), ds))
-    return jsonify(flows={str(f["id"]): s for f, s in zip(fl, fres)},
-                   domains={str(d["id"]): s for d, s in zip(ds, dres)})
+        res = list(ex.map(lambda d: probe(d["domain"]), ds))
+    return jsonify(domains={str(d["id"]): r for d, r in zip(ds, res)})
 
 
 # ---------- Frontend ----------
@@ -268,22 +286,29 @@ const F_PILL = {running:['up','Running'], stopped:['down','Stopped'], checking:[
 const pill = (m, k) => `<span class="pill ${m[k][0]}">${m[k][1]}</span>`;
 
 const dS = d => status.domains[d.id] || 'checking';
-const fS = f => status.flows[f.id] || 'checking';
 
 function flowState(f){
-  const all = [fS(f), ...f.domains.map(dS)];
+  const all = f.domains.map(dS);
   if(all.includes('running')) return 'running';
   if(all.includes('checking')) return 'checking';
   return 'stopped';
 }
 
 function runningLine(f){
+  if(!f.domains.length) return {t:'No domains added', c:'warn'};
   const r = f.domains.filter(d => dS(d) === 'running').map(d => d.domain);
-  if(!r.length && fS(f) === 'running') r.push(f.url);
   if(r.length) return {t:'Running on: ' + r.join(', '), c:'ok'};
   if(flowState(f) === 'checking') return {t:'Checking…', c:''};
-  const sb = [fS(f), ...f.domains.map(dS)].includes('standby');
-  return sb ? {t:'Not running · all online domains are on standby', c:'warn'} : {t:'Not running · all offline', c:'bad'};
+  return f.domains.some(d => dS(d) === 'standby')
+    ? {t:'Not running · all online domains are on standby', c:'warn'}
+    : {t:'Not running · all offline', c:'bad'};
+}
+
+function runHtml(f, L){
+  const r = f.domains.filter(d => dS(d) === 'running');
+  return r.length
+    ? 'Running on: ' + r.map(d => `<a href="${esc(full(d.domain))}" target="_blank" rel="noopener">${esc(d.domain)}</a>`).join(', ')
+    : esc(L.t);
 }
 
 async function api(path, method='GET', body){
@@ -322,8 +347,7 @@ function openForm(title, fields, vals, onSave){
 $('#mcancel').onclick = () => $('#modal').hidden = true;
 
 const FLOW_FIELDS = [
-  {name:'name', label:'MacroFlow Name', ph:'e.g. Shop Flow 1'},
-  {name:'url',  label:'Render URL', ph:'https://myflow.onrender.com'}
+  {name:'name', label:'MacroFlow Name', ph:'e.g. Shop Flow 1'}
 ];
 const DOM_FIELDS = [
   {name:'domain', label:'Domain', ph:'example.com'},
@@ -368,8 +392,7 @@ function renderFlow(id){
     <button class="btn" id="refresh">${busy ? '…' : '↻'}</button></header>
   <div class="card">
     <div class="top"><span class="name">${esc(f.name)}</span>${pill(F_PILL, flowState(f))}</div>
-    <div class="sub"><a href="${esc(full(f.url))}" target="_blank" rel="noopener">${esc(f.url)}</a></div>
-    <div class="sub ${L.c}">${esc(L.t)}</div>
+    <div class="sub ${L.c}">${runHtml(f, L)}</div>
     <div class="row" style="margin-top:12px">
       <button class="btn sm" id="editFlow">Edit</button>
       <button class="btn sm danger" id="delFlow">Delete</button></div></div>
