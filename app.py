@@ -1,17 +1,15 @@
-import os, time, sqlite3, hmac, urllib.request, urllib.error
+import os, sqlite3, hmac, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, request, jsonify, Response
 
 app = Flask(__name__)
 
 PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
-HB_KEY = os.environ.get("HEARTBEAT_KEY", "")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 PG = bool(DATABASE_URL)
 DB_PATH = os.environ.get("DB_PATH") or (
     "/var/data/macroflow.db" if os.path.isdir("/var/data") else "macroflow.db"
 )
-HB_TTL = 180  # Heartbeat এত সেকেন্ড পুরনো হলে ধরা হবে MacroFlow আর চলছে না
 
 if PG:
     import psycopg2, psycopg2.extras
@@ -47,20 +45,9 @@ def run(sql, args=(), fetch=None, insert=False):
 
 def init_db():
     pk = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
-    run(f"CREATE TABLE IF NOT EXISTS flows (id {pk}, name TEXT NOT NULL, url TEXT NOT NULL, "
-        f"check_path TEXT NOT NULL DEFAULT '/health', check_text TEXT NOT NULL DEFAULT '')")
+    run(f"CREATE TABLE IF NOT EXISTS flows (id {pk}, name TEXT NOT NULL, url TEXT NOT NULL)")
     run(f"CREATE TABLE IF NOT EXISTS domains (id {pk}, flow_id INTEGER NOT NULL, "
-        f"domain TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'backup', last_seen BIGINT NOT NULL DEFAULT 0)")
-    # আগের Version-এর Database থাকলে নতুন Column যোগ হবে, Data অক্ষত থাকবে
-    for sql in (
-        "ALTER TABLE flows ADD COLUMN check_path TEXT NOT NULL DEFAULT '/health'",
-        "ALTER TABLE flows ADD COLUMN check_text TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE domains ADD COLUMN last_seen BIGINT NOT NULL DEFAULT 0",
-    ):
-        try:
-            run(sql)
-        except Exception:
-            pass
+        f"domain TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'backup')")
 
 
 init_db()
@@ -69,7 +56,7 @@ init_db()
 # ---------- Password (ADMIN_PASSWORD সেট করলে চালু হবে) ----------
 @app.before_request
 def auth():
-    if not PASSWORD or request.path == "/api/heartbeat":
+    if not PASSWORD:
         return
     a = request.authorization
     if not a or not hmac.compare_digest(a.password or "", PASSWORD):
@@ -97,51 +84,34 @@ def full(u):
     return u if u.lower().startswith("http") else "https://" + u
 
 
-def norm(d):
-    d = (d or "").strip().lower()
-    for p in ("https://", "http://"):
-        if d.startswith(p):
-            d = d[len(p):]
-    return d.split("/")[0]
-
-
-def clean_path(p):
-    p = (p or "").strip()
-    return "/" + p.lstrip("/") if p else "/health"
-
-
 def clean_role(r):
     return "primary" if r == "primary" else "backup"
 
 
-def fetch(url, timeout=8):
-    """(status_code, body) ফেরত দেয়; সংযোগ না হলে (0, '')"""
+def probe(url, timeout=15):
+    """
+    MacroFlow একই Database-এ একসাথে একটিই সক্রিয় থাকে, বাকিগুলো Standby।
+      চালু Server   -> GET /healthz  = 200, Body "ok"
+      Standby Server -> GET /healthz  = 200, Body "MicroFlow standby: ..."
+    ফেরত: running | standby | offline
+    """
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "MacroFlowDashboard/1.0"})
+        req = urllib.request.Request(full(url) + "/healthz", headers={"User-Agent": "MacroFlowDashboard/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read(200000).decode("utf-8", "ignore")
-    except urllib.error.HTTPError as e:
-        return e.code, ""
+            body = r.read(2000).decode("utf-8", "ignore").strip().lower()
+            if r.status == 200 and body == "ok":
+                return "running"
+            if "standby" in body:
+                return "standby"
     except Exception:
-        return 0, ""
-
-
-def is_online(url):
-    return 0 < fetch(full(url))[0] < 500
-
-
-def is_running(domain, path, text):
-    """Domain-এর MacroFlow Path-এ 200 এলে (এবং Text থাকলে মিললে) MacroFlow চলছে।"""
-    code, body = fetch(full(domain) + path)
-    if code != 200:
-        return False
-    return (text.lower() in body.lower()) if text else True
+        pass
+    return "offline"
 
 
 # ---------- API ----------
 @app.get("/api/flows")
 def get_flows():
-    fl = run("SELECT * FROM flows ORDER BY id", fetch="all")
+    fl = run("SELECT id,name,url FROM flows ORDER BY id", fetch="all")
     ds = run("SELECT id,flow_id,domain,role FROM domains "
              "ORDER BY CASE WHEN role='primary' THEN 0 ELSE 1 END, id", fetch="all")
     for f in fl:
@@ -149,26 +119,23 @@ def get_flows():
     return jsonify(fl)
 
 
-def flow_fields():
-    d = request.get_json(force=True, silent=True) or {}
-    return clean(d.get("name")), clean(d.get("url")), clean_path(d.get("check_path")), (d.get("check_text") or "").strip()
-
-
 @app.post("/api/flows")
 def add_flow():
-    name, url, path, text = flow_fields()
+    d = request.get_json(force=True, silent=True) or {}
+    name, url = clean(d.get("name")), clean(d.get("url"))
     if not name or not url:
         return err("Name and URL are required")
-    run("INSERT INTO flows(name,url,check_path,check_text) VALUES(?,?,?,?)", (name, url, path, text), insert=True)
+    run("INSERT INTO flows(name,url) VALUES(?,?)", (name, url), insert=True)
     return jsonify(ok=True)
 
 
 @app.put("/api/flows/<int:fid>")
 def edit_flow(fid):
-    name, url, path, text = flow_fields()
+    d = request.get_json(force=True, silent=True) or {}
+    name, url = clean(d.get("name")), clean(d.get("url"))
     if not name or not url:
         return err("Name and URL are required")
-    run("UPDATE flows SET name=?, url=?, check_path=?, check_text=? WHERE id=?", (name, url, path, text, fid))
+    run("UPDATE flows SET name=?, url=? WHERE id=?", (name, url, fid))
     return jsonify(ok=True)
 
 
@@ -214,40 +181,15 @@ def del_domain(did):
     return jsonify(ok=True)
 
 
-@app.route("/api/heartbeat", methods=["GET", "POST"])
-def heartbeat():
-    """MacroFlow নিজে জানাবে সে কোন Domain-এ চলছে: /api/heartbeat?key=XXX&domain=example.com"""
-    if not HB_KEY or not hmac.compare_digest(request.values.get("key", ""), HB_KEY):
-        return Response("forbidden", 403)
-    want = norm(request.values.get("domain"))
-    if not want:
-        return Response("domain required", 400)
-    ids = [d["id"] for d in run("SELECT id,domain FROM domains", fetch="all") if norm(d["domain"]) == want]
-    for i in ids:
-        run("UPDATE domains SET last_seen=? WHERE id=?", (int(time.time()), i))
-    return jsonify(ok=True, matched=len(ids))
-
-
 @app.get("/api/status")
 def status():
-    fl = run("SELECT id,url,check_path,check_text FROM flows", fetch="all")
-    ds = run("SELECT id,flow_id,domain,last_seen FROM domains", fetch="all")
-    fmap = {f["id"]: f for f in fl}
-    now = int(time.time())
-
-    def job(d):
-        f = fmap.get(d["flow_id"])
-        on = is_online(d["domain"])
-        run_ = (now - (d["last_seen"] or 0)) < HB_TTL  # Heartbeat এসেছে
-        if on and not run_ and f:
-            run_ = is_running(d["domain"], f["check_path"], f["check_text"])
-        return {"on": on, "run": bool(on and run_) or (now - (d["last_seen"] or 0)) < HB_TTL}
-
+    fl = run("SELECT id,url FROM flows", fetch="all")
+    ds = run("SELECT id,domain FROM domains", fetch="all")
     with ThreadPoolExecutor(24) as ex:
-        flow_res = list(ex.map(lambda f: is_online(f["url"]), fl))
-        dom_res = list(ex.map(job, ds))
-    return jsonify(flows={str(f["id"]): ok for f, ok in zip(fl, flow_res)},
-                   domains={str(d["id"]): r for d, r in zip(ds, dom_res)})
+        fres = list(ex.map(lambda f: probe(f["url"]), fl))
+        dres = list(ex.map(lambda d: probe(d["domain"]), ds))
+    return jsonify(flows={str(f["id"]): s for f, s in zip(fl, fres)},
+                   domains={str(d["id"]): s for d, s in zip(ds, dres)})
 
 
 # ---------- Frontend ----------
@@ -275,11 +217,11 @@ a.card:active{background:#fafbfc}
 .pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .up{background:#e7f6ec;color:#17803d}
 .down{background:#fdecec;color:#c62828}
+.sb{background:#fff4e0;color:#b45309}
 .checking{background:#eef0f3;color:#6b7280}
 .tag{font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;text-transform:uppercase;letter-spacing:.3px}
 .primary{background:#e0ebff;color:#1d4ed8}
 .backup{background:#f0f1f3;color:#555}
-.runon{background:#17803d;color:#fff}
 .btn{border:1px solid #d9dce1;background:#fff;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1c1f24}
 .btn.pri{background:#2563eb;border-color:#2563eb;color:#fff}
 .btn.danger{color:#c62828}
@@ -319,18 +261,29 @@ let flows = [], status = {flows:{}, domains:{}}, busy = false;
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const full = u => /^https?:\/\//i.test(u) ? u : 'https://' + u;
-const pill = (s, t) => `<span class="pill ${s}">${t[s]}</span>`;
-const FLOW_T = {up:'Running', down:'Stopped', checking:'Checking'};
-const DOM_T  = {up:'Online',  down:'Offline', checking:'Checking'};
 
-const dOn  = d => { const s = status.domains[d.id]; return s === undefined ? 'checking' : s.on ? 'up' : 'down'; };
-const dRun = d => { const s = status.domains[d.id]; return !!(s && s.run); };
+// Domain অবস্থা: running = MacroFlow এখানে চলছে, standby = Online কিন্তু অপেক্ষায়, offline = সাড়া নেই
+const D_PILL = {running:['up','Running'], standby:['sb','Standby'], offline:['down','Offline'], checking:['checking','Checking']};
+const F_PILL = {running:['up','Running'], stopped:['down','Stopped'], checking:['checking','Checking']};
+const pill = (m, k) => `<span class="pill ${m[k][0]}">${m[k][1]}</span>`;
+
+const dS = d => status.domains[d.id] || 'checking';
+const fS = f => status.flows[f.id] || 'checking';
 
 function flowState(f){
-  if(!f.domains.length){ const v = status.flows[f.id]; return v === undefined ? 'checking' : v ? 'up' : 'down'; }
-  if(f.domains.some(dRun)) return 'up';
-  if(f.domains.some(d => status.domains[d.id] === undefined)) return 'checking';
-  return 'down';
+  const all = [fS(f), ...f.domains.map(dS)];
+  if(all.includes('running')) return 'running';
+  if(all.includes('checking')) return 'checking';
+  return 'stopped';
+}
+
+function runningLine(f){
+  const r = f.domains.filter(d => dS(d) === 'running').map(d => d.domain);
+  if(!r.length && fS(f) === 'running') r.push(f.url);
+  if(r.length) return {t:'Running on: ' + r.join(', '), c:'ok'};
+  if(flowState(f) === 'checking') return {t:'Checking…', c:''};
+  const sb = [fS(f), ...f.domains.map(dS)].includes('standby');
+  return sb ? {t:'Not running · all online domains are on standby', c:'warn'} : {t:'Not running · all offline', c:'bad'};
 }
 
 async function api(path, method='GET', body){
@@ -357,7 +310,7 @@ function openForm(title, fields, vals, onSave){
   $('#merr').textContent = '';
   $('#mfields').innerHTML = fields.map(f => f.type === 'select'
     ? `<label>${f.label}<select name="${f.name}">${f.options.map(o => `<option value="${o[0]}" ${vals[f.name]===o[0]?'selected':''}>${o[1]}</option>`).join('')}</select></label>`
-    : `<label>${f.label}<input name="${f.name}" value="${esc(vals[f.name] ?? f.def ?? '')}" placeholder="${f.ph||''}" ${f.opt?'':'required'} autocomplete="off" autocapitalize="off"></label>`
+    : `<label>${f.label}<input name="${f.name}" value="${esc(vals[f.name] ?? '')}" placeholder="${f.ph||''}" required autocomplete="off" autocapitalize="off"></label>`
   ).join('');
   $('#modal').hidden = false;
   $('#mform').onsubmit = async e => {
@@ -370,28 +323,18 @@ $('#mcancel').onclick = () => $('#modal').hidden = true;
 
 const FLOW_FIELDS = [
   {name:'name', label:'MacroFlow Name', ph:'e.g. Shop Flow 1'},
-  {name:'url',  label:'Render URL', ph:'https://myflow.onrender.com'},
-  {name:'check_path', label:'Running Check Path (MacroFlow চললে যে Path-এ সাড়া দেয়)', ph:'/health', def:'/health'},
-  {name:'check_text', label:'Expected Text (ঐচ্ছিক, Path-এর Response-এ থাকা শব্দ)', ph:'ok', opt:true}
+  {name:'url',  label:'Render URL', ph:'https://myflow.onrender.com'}
 ];
 const DOM_FIELDS = [
   {name:'domain', label:'Domain', ph:'example.com'},
   {name:'role', label:'Type', type:'select', options:[['primary','Primary'],['backup','Backup']]}
 ];
 
-function runningLine(f){
-  if(!f.domains.length) return {t:'No domains added', c:'warn'};
-  const r = f.domains.filter(dRun);
-  if(r.length) return {t:'Running on: ' + r.map(d => d.domain).join(', '), c:'ok'};
-  if(flowState(f) === 'checking') return {t:'Checking…', c:''};
-  return {t:'Not running on any domain', c:'bad'};
-}
-
 function card(f){
   const L = runningLine(f);
-  const on = f.domains.filter(d => dOn(d) === 'up').length;
+  const on = f.domains.filter(d => ['running','standby'].includes(dS(d))).length;
   return `<a class="card" href="#/flow/${f.id}">
-    <div class="top"><span class="name">${esc(f.name)}</span>${pill(flowState(f), FLOW_T)}</div>
+    <div class="top"><span class="name">${esc(f.name)}</span>${pill(F_PILL, flowState(f))}</div>
     <div class="sub ${L.c}">${esc(L.t)}</div>
     <div class="sub">${on}/${f.domains.length} domains online</div></a>`;
 }
@@ -407,10 +350,10 @@ function renderHome(){
 }
 
 function domRow(d){
-  const run = dRun(d);
-  return `<div class="card dom ${run ? 'isrun' : ''}">
-    <div class="top"><span class="name">${esc(d.domain)}</span>${pill(dOn(d), DOM_T)}</div>
-    <div class="row"><span class="tag ${d.role}">${d.role}</span>${run ? '<span class="tag runon">▶ MacroFlow Running</span>' : ''}</div>
+  const s = dS(d);
+  return `<div class="card dom ${s === 'running' ? 'isrun' : ''}">
+    <div class="top"><span class="name">${esc(d.domain)}</span>${pill(D_PILL, s)}</div>
+    <div class="row"><span class="tag ${d.role}">${d.role}</span></div>
     <div class="row"><span class="sp"></span>
       <button class="btn sm" data-edit="${d.id}">Edit</button>
       <button class="btn sm danger" data-del="${d.id}">Delete</button></div></div>`;
@@ -424,10 +367,9 @@ function renderFlow(id){
   <header><a class="back" href="#">← Back</a>
     <button class="btn" id="refresh">${busy ? '…' : '↻'}</button></header>
   <div class="card">
-    <div class="top"><span class="name">${esc(f.name)}</span>${pill(flowState(f), FLOW_T)}</div>
+    <div class="top"><span class="name">${esc(f.name)}</span>${pill(F_PILL, flowState(f))}</div>
     <div class="sub"><a href="${esc(full(f.url))}" target="_blank" rel="noopener">${esc(f.url)}</a></div>
     <div class="sub ${L.c}">${esc(L.t)}</div>
-    <div class="sub">Check: ${esc(f.check_path)}${f.check_text ? ' contains “' + esc(f.check_text) + '”' : ''}</div>
     <div class="row" style="margin-top:12px">
       <button class="btn sm" id="editFlow">Edit</button>
       <button class="btn sm danger" id="delFlow">Delete</button></div></div>
