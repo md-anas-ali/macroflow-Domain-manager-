@@ -304,6 +304,27 @@ def _exec(t, sql, args, fetch, insert, bump):
         con.close()
 
 
+def mirror_now(src_t):
+    """লেখার সাথে সাথেই বাকি সব Database-এ (GitHub সহ) একই Data কপি করে।
+    কোনোটা বন্ধ থাকলে লেখা আটকায় না; ফিরে এলে maintain() ধরিয়ে দেয়।"""
+    try:
+        st = read_state(src_t)
+    except Exception:
+        return
+    for t in TARGETS:
+        if t is src_t or t.ok is False:
+            continue
+        try:
+            write_state(t, st)
+            t.version, t.synced, t.last_sync = st["version"], True, now()
+        except Exception as e:
+            t.synced, t.error = False, scrub(e)
+            if t.kind == "github":
+                GH["error"] = t.error
+            if is_down(e):
+                t.ok = False
+
+
 def run(sql, args=(), fetch=None, insert=False):
     """চালু Database-এ চালায়। বন্ধ থাকলে নিজে থেকে পরেরটায় চলে যায়।"""
     write = not sql.lstrip().upper().startswith("SELECT")
@@ -316,6 +337,7 @@ def run(sql, args=(), fetch=None, insert=False):
             if write:
                 with LOCK:
                     res = _exec(t, sql, args, fetch, insert, True)
+                    mirror_now(t)
                 KICK.set()  # লেখার পর Background-এ বাকি Database-এ Copy হবে
             else:
                 res = _exec(t, sql, args, fetch, insert, False)
@@ -422,9 +444,6 @@ def maintain():
             if full_sig(st) == want:
                 t.synced, t.last_sync = True, now()
                 continue
-            if t.kind == "github" and GH["time"] and time.time() - GH["time"] < SNAPSHOT_EVERY:
-                t.synced = False  # প্রতিটা বদলে Commit না করে নির্দিষ্ট বিরতিতে Push
-                continue
             try:
                 write_state(t, src)
                 t.version, t.synced, t.last_sync = src["version"], True, now()
@@ -449,7 +468,7 @@ def gh_call(method, path, body=None):
         headers={"Authorization": "Bearer " + GH_TOKEN, "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "MacroFlowDomainManager",
                  "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.urlopen(req, timeout=8) as r:
         return json.loads(r.read().decode("utf-8") or "{}")
 
 
@@ -865,8 +884,6 @@ input,select{display:block;width:100%;margin-top:5px;padding:11px;font-size:16px
 .dom.isrun{border-color:#9fd5b1;background:#f6fcf8}
 .dom .row{margin-top:10px}
 .dom .sp{flex:1}
-.dbrow{border-top:1px solid #eef0f3;padding:10px 0}.dbrow.first{border-top:0}
-.snap{padding:6px 0;font-size:13px;word-break:break-all}.snap .sp{flex:1}.muted{color:#6b7280}
 </style></head>
 <body><div class="wrap" id="app"></div>
 
@@ -884,7 +901,7 @@ input,select{display:block;width:100%;margin-top:5px;padding:11px;font-size:16px
 
 <script>
 const $ = s => document.querySelector(s);
-let flows = [], status = {flows:{}, domains:{}}, busy = false, dbs = null, snapOpen = false;
+let flows = [], status = {flows:{}, domains:{}}, busy = false;
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const full = u => /^https?:\/\//i.test(u) ? u : 'https://' + u;
@@ -935,7 +952,6 @@ async function load(){
 async function checkStatus(){
   if(busy) return;
   busy = true; render();
-  try{ dbs = await api('dbs'); render(); }catch(e){}
   try{ status = await api('status'); }catch(e){}
   busy = false; render();
 }
@@ -973,59 +989,14 @@ function card(f){
     <div class="sub">${on}/${f.domains.length} domains online</div></a>`;
 }
 
-const fmtSize = n => n > 1024 ? (n / 1024).toFixed(1) + ' KB' : n + ' B';
-
-function dbPanel(){
-  if(!dbs) return '';
-  const P = {active:['up','Active'], standby:['sb','Standby'], offline:['down','Offline'], checking:['checking','Checking']};
-  const rows = dbs.targets.map((t, i) => {
-    const p = P[t.state] || P.checking;
-    const note = t.state === 'offline' ? (t.error || 'Not reachable')
-      : (t.state === 'standby' && t.synced === false) ? 'Not in sync yet'
-      : 'v' + t.version + (t.last_sync ? ' · synced ' + t.last_sync : '');
-    return `<div class="dbrow ${i ? '' : 'first'}"><div class="top"><span class="name">${esc(t.label)}</span><span class="pill ${p[0]}">${p[1]}</span></div>
-      <div class="sub">${esc(t.where)}</div><div class="sub ${t.state === 'offline' ? 'bad' : ''}">${esc(note)}</div></div>`;
-  }).join('');
-  const snaps = dbs.snapshots.length
-    ? dbs.snapshots.map(s => `<div class="row snap"><span class="sp">${esc(s.name)} <span class="muted">· ${fmtSize(s.size)} · ${esc(s.time)}</span></span><button class="btn sm" data-restore="${esc(s.name)}">Restore</button></div>`).join('')
-    : '<p class="empty" style="padding:8px 0">No snapshots yet.</p>';
-  const g = dbs.github || {};
-  const gh = g.enabled
-    ? `<div class="sub ${g.error ? 'bad' : ''}">GitHub: ${esc(g.repo)} · ${esc(g.branch)}/${esc(g.path)} · ${esc(g.error || (g.last_push ? 'pushed ' + g.last_push : 'waiting for first push'))}</div>`
-    : '<div class="sub">GitHub backup: off (set GITHUB_TOKEN and GITHUB_REPO)</div>';
-  const act = dbs.active ? `<span class="pill up">Using: ${esc(dbs.active)}</span>` : '<span class="pill down">No database</span>';
-  return `<div class="card" style="margin-top:18px">
-    <div class="top"><span class="name">Databases</span>${act}</div>
-    <div class="sub">Backup folder: ${esc(dbs.backup_dir)}</div>${gh}
-    <div style="margin-top:6px">${rows}</div>
-    <div class="row" style="margin-top:6px">
-      <button class="btn sm" id="dbSync">Sync now</button>
-      <button class="btn sm" id="dbBackup">Backup now</button>
-      <a class="btn sm" style="text-decoration:none" href="/api/backup/download">Download</a></div>
-    <details id="snapBox" style="margin-top:12px" ${snapOpen ? 'open' : ''}><summary class="sub" style="cursor:pointer">Snapshots (${dbs.snapshots.length})</summary>${snaps}</details></div>`;
-}
-
-function bindDb(){
-  const act = async fn => { try{ await fn(); dbs = await api('dbs'); }catch(e){ alert(e.message); } render(); };
-  const s = $('#dbSync'); if(s) s.onclick = () => act(() => api('dbs/sync', 'POST'));
-  const b = $('#dbBackup'); if(b) b.onclick = () => act(() => api('backup/now', 'POST'));
-  const det = $('#snapBox'); if(det) det.ontoggle = () => { snapOpen = det.open; };
-  document.querySelectorAll('[data-restore]').forEach(x => x.onclick = () => {
-    if(confirm('Restore ' + x.dataset.restore + '?\nThe current data is saved as a snapshot first.'))
-      act(async () => { await api('backup/restore', 'POST', {file: x.dataset.restore}); await load(); });
-  });
-}
-
 function renderHome(){
   $('#app').innerHTML = `
   <header><h1>MacroFlow</h1>
     <div class="row"><button class="btn" id="refresh">${busy ? '…' : '↻'}</button>
     <button class="btn pri" id="addFlow">+ Add</button></div></header>
-  ${flows.length ? flows.map(card).join('') : '<p class="empty">No MacroFlow yet. Tap “+ Add”.</p>'}
-  ${dbPanel()}`;
+  ${flows.length ? flows.map(card).join('') : '<p class="empty">No MacroFlow yet. Tap “+ Add”.</p>'}`;
   $('#refresh').onclick = checkStatus;
   $('#addFlow').onclick = () => openForm('Add MacroFlow', FLOW_FIELDS, {}, async d => { await api('flows','POST',d); await load(); });
-  bindDb();
 }
 
 function domRow(d){
