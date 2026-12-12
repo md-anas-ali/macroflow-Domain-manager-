@@ -1,4 +1,6 @@
-import os, sqlite3, hmac, urllib.request, urllib.error
+import os, re, json, time, base64, sqlite3, hmac, hashlib, threading, urllib.request, urllib.error
+from datetime import datetime, timezone
+from urllib.parse import urlparse, quote
 from concurrent.futures import ThreadPoolExecutor
 from flask import Flask, request, jsonify, Response
 
@@ -6,56 +8,578 @@ app = Flask(__name__)
 
 PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
-PG = bool(DATABASE_URL)
 DB_PATH = os.environ.get("DB_PATH") or (
     "/var/data/macroflow.db" if os.path.isdir("/var/data") else "macroflow.db"
 )
 
-if PG:
-    import psycopg2, psycopg2.extras
+# ---------- Backup সেটিং (সব Environment Variable দিয়ে বদলানো যায়) ----------
+#   DATABASE_URL            -> মূল (Primary) Database
+#   BACKUP_DATABASE_URLS    -> আরও Database, কমা/স্পেস/নতুন লাইন দিয়ে আলাদা
+#   DATABASE_URL_2 .. _9    -> আরও Database (একটা করে Variable-এ একটা)
+#   BACKUP_DIR              -> Backup Folder (এখানে macroflow-backup.db + snapshots/ থাকবে)
+#   BACKUP_KEEP             -> কয়টা Snapshot রাখবে (ডিফল্ট 50)
+#   BACKUP_EVERY_SECONDS    -> দুই Snapshot-এর মধ্যে সর্বনিম্ন সময় (ডিফল্ট 300)
+#   DB_CHECK_SECONDS        -> কত সেকেন্ড পরপর সব Database চেক ও Sync (ডিফল্ট 30)
+#   --- GitHub Repo Folder-এ Backup (সব না দিলে বন্ধ থাকে) ---
+#   GITHUB_TOKEN            -> Fine-grained Token (শুধু এই Repo, Contents: Read and write)
+#   GITHUB_REPO             -> owner/repo  (যেমন rafi/macroflow-Domain-manager-)
+#   GITHUB_BRANCH           -> ডিফল্ট 'backup'  (main দিলে প্রতি Backup-এ Render Redeploy হতে পারে!)
+#   GITHUB_BACKUP_PATH      -> ডিফল্ট backup/macroflow-backup.json
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BACKUP_DIR = os.environ.get("BACKUP_DIR") or (
+    "/var/data/backup" if os.path.isdir("/var/data") else os.path.join(BASE_DIR, "backup")
+)
+SNAP_DIR = os.path.join(BACKUP_DIR, "snapshots")
+SNAP_RE = re.compile(r"^macroflow-[0-9A-Za-z._-]+\.json$")
 
 
-# ---------- Database (DATABASE_URL থাকলে Postgres, নইলে SQLite) ----------
-def run(sql, args=(), fetch=None, insert=False):
-    if PG:
-        sql = sql.replace("?", "%s")
-        if insert:
-            sql += " RETURNING id"
-        con = psycopg2.connect(DATABASE_URL)
-        cur = con.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-    else:
-        con = sqlite3.connect(DB_PATH)
-        con.row_factory = sqlite3.Row
-        cur = con.cursor()
+def _int_env(name, default):
     try:
-        cur.execute(sql, args)
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+KEEP_SNAPSHOTS = _int_env("BACKUP_KEEP", 50)
+SNAPSHOT_EVERY = _int_env("BACKUP_EVERY_SECONDS", 300)
+CHECK_EVERY = _int_env("DB_CHECK_SECONDS", 30)
+CONNECT_TIMEOUT = 5
+GH_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+GH_REPO = os.environ.get("GITHUB_REPO", "").strip().strip("/")
+GH_BRANCH = os.environ.get("GITHUB_BRANCH", "").strip() or "backup"
+GH_PATH = (os.environ.get("GITHUB_BACKUP_PATH", "").strip().strip("/")) or "backup/macroflow-backup.json"
+GH_ON = bool(GH_TOKEN and GH_REPO)
+SEED_FILE = os.path.join(BASE_DIR, *GH_PATH.split("/"))  # Repo Folder-এর ফাইল (Deploy-এর সাথে আসে)
+
+try:
+    import psycopg2, psycopg2.extras, psycopg2.errors
+except ImportError:  # Postgres ব্যবহার না করলে লাগবে না
+    psycopg2 = None
+
+_down = [sqlite3.OperationalError, OSError, RuntimeError]
+if psycopg2:
+    _down += [psycopg2.OperationalError, psycopg2.InterfaceError, psycopg2.errors.UndefinedTable]
+DOWN = tuple(_down)
+
+
+def is_down(e):
+    return isinstance(e, DOWN)
+
+
+def scrub(e):
+    """Error লেখা থেকে Password সরিয়ে দেয়।"""
+    s = re.sub(r"://[^/\s@]*@", "://***@", str(e))
+    if GH_TOKEN:
+        s = s.replace(GH_TOKEN, "***")
+    return s[:200]
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+# ---------- Database তালিকা ----------
+class Target:
+    def __init__(self, label, kind, dsn):
+        self.label, self.kind, self.dsn = label, kind, dsn
+        self.ok = None          # True = চালু, False = বন্ধ, None = এখনো দেখা হয়নি
+        self.version = None
+        self.error = ""
+        self.synced = None
+        self.last_sync = None
+
+    def where(self):
+        if self.kind == "pg":
+            u = urlparse(self.dsn)
+            return "Postgres · %s%s" % (u.hostname or "?", u.path or "")
+        return "SQLite file · " + self.dsn
+
+
+def _split(s):
+    return [x for x in re.split(r"[,\s]+", s or "") if x]
+
+
+def build_targets():
+    ts = []
+
+    def add(label, spec):
+        spec = (spec or "").strip()
+        if not spec:
+            return
+        if spec.lower().startswith(("postgres://", "postgresql://")):
+            kind, dsn = "pg", spec
+        else:
+            kind = "sqlite"
+            dsn = spec[len("sqlite:///"):] if spec.lower().startswith("sqlite:///") else spec
+        if any(t.dsn == dsn for t in ts):
+            return
+        ts.append(Target(label, kind, dsn))
+
+    add("Primary", DATABASE_URL or DB_PATH)
+    n = 1
+    for u in _split(os.environ.get("BACKUP_DATABASE_URLS", "")):
+        add("Backup %d" % n, u)
+        n += 1
+    for i in range(2, 10):
+        add("Backup %d" % n, os.environ.get("DATABASE_URL_%d" % i, ""))
+        n += 1
+    add("Folder", os.path.join(BACKUP_DIR, "macroflow-backup.db"))
+    return ts
+
+
+TARGETS = build_targets()
+LOCK = threading.RLock()
+KICK = threading.Event()
+S = {"active": None, "snap_sig": None, "snap_time": 0, "checked": None}
+
+
+def connect(t):
+    if t.kind == "pg":
+        if psycopg2 is None:
+            raise RuntimeError("psycopg2 is not installed")
+        con = psycopg2.connect(t.dsn, connect_timeout=CONNECT_TIMEOUT)
+        return con, con.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    d = os.path.dirname(t.dsn)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    con = sqlite3.connect(t.dsn, timeout=CONNECT_TIMEOUT)
+    con.row_factory = sqlite3.Row
+    return con, con.cursor()
+
+
+def ensure_schema(t):
+    pk = "SERIAL PRIMARY KEY" if t.kind == "pg" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    con, cur = connect(t)
+    try:
+        cur.execute(f"CREATE TABLE IF NOT EXISTS flows (id {pk}, name TEXT NOT NULL, url TEXT NOT NULL)")
+        cur.execute(f"CREATE TABLE IF NOT EXISTS domains (id {pk}, flow_id INTEGER NOT NULL, "
+                    f"domain TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'backup')")
+        # version: প্রতি লেখায় ১ বাড়ে; সবচেয়ে নতুন Database কোনটা তা এ দিয়েই বোঝা যায়
+        cur.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BIGINT NOT NULL)")
+        cur.execute("INSERT INTO meta(key,value) VALUES('version',0) ON CONFLICT(key) DO NOTHING")
+        con.commit()
+    finally:
+        con.close()
+
+
+def read_state(t):
+    con, cur = connect(t)
+    try:
+        cur.execute("SELECT id,name,url FROM flows ORDER BY id")
+        flows = [dict(r) for r in cur.fetchall()]
+        cur.execute("SELECT id,flow_id,domain,role FROM domains ORDER BY id")
+        domains = [dict(r) for r in cur.fetchall()]
+        cur.execute("SELECT value FROM meta WHERE key='version'")
+        r = cur.fetchone()
+        return {"version": int(r["value"]) if r else 0, "flows": flows, "domains": domains}
+    finally:
+        con.close()
+
+
+def write_state(t, st):
+    """একটা Database-এর পুরো Data বদলে st বসায় (এক Transaction-এ)। Table ছোট, তাই সহজ ও নিরাপদ।"""
+    q = (lambda s: s.replace("?", "%s")) if t.kind == "pg" else (lambda s: s)
+    con, cur = connect(t)
+    try:
+        cur.execute("DELETE FROM domains")
+        cur.execute("DELETE FROM flows")
+        for f in st["flows"]:
+            cur.execute(q("INSERT INTO flows(id,name,url) VALUES(?,?,?)"), (f["id"], f["name"], f.get("url", "")))
+        for d in st["domains"]:
+            cur.execute(q("INSERT INTO domains(id,flow_id,domain,role) VALUES(?,?,?,?)"),
+                        (d["id"], d["flow_id"], d["domain"], d["role"]))
+        cur.execute(q("UPDATE meta SET value=? WHERE key='version'"), (st["version"],))
+        if t.kind == "pg":
+            for tb in ("flows", "domains"):
+                cur.execute("SELECT setval(pg_get_serial_sequence('%s','id'), "
+                            "(SELECT COALESCE(MAX(id),0)+1 FROM %s), false)" % (tb, tb))
+        con.commit()
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        con.close()
+
+
+def content_sig(st):
+    return hashlib.sha1(json.dumps([st["flows"], st["domains"]], sort_keys=True, default=str).encode()).hexdigest()
+
+
+def full_sig(st):
+    return (st["version"], content_sig(st))
+
+
+# ---------- কোন Database চালু/সবচেয়ে নতুন তা বের করা ----------
+def _probe(t):
+    try:
+        ensure_schema(t)
+        return t, read_state(t), None
+    except Exception as e:
+        return t, None, e
+
+
+def probe_all(targets):
+    """সবগুলো একসাথে চেক করে; ফেরত: [(target, state)] শুধু চালুগুলো।"""
+    if not targets:
+        return []
+    with ThreadPoolExecutor(len(targets)) as ex:
+        out = list(ex.map(_probe, targets))
+    healthy = []
+    for t, st, e in out:
+        if e is None:
+            t.ok, t.version, t.error = True, st["version"], ""
+            healthy.append((t, st))
+        else:
+            t.ok, t.error, t.synced = False, scrub(e), False
+    return healthy
+
+
+def best_of(healthy):
+    # সবচেয়ে বেশি version জেতে; সমান হলে তালিকায় যেটা আগে (Primary আগে)
+    return max(healthy, key=lambda x: (x[1]["version"], -TARGETS.index(x[0])))
+
+
+def mark_down(t, e):
+    t.ok, t.error, t.synced = False, scrub(e), False
+    if S["active"] is t:
+        S["active"] = None
+
+
+def get_active(exclude=()):
+    t = S["active"]
+    if t is not None and t not in exclude:
+        return t
+    healthy = probe_all([x for x in TARGETS if x not in exclude])  # Failover
+    if not healthy:
+        return None
+    t = best_of(healthy)[0]
+    S["active"] = t
+    KICK.set()
+    return t
+
+
+def _exec(t, sql, args, fetch, insert, bump):
+    pg = t.kind == "pg"
+    q = sql.replace("?", "%s") if pg else sql
+    if insert and pg:
+        q += " RETURNING id"
+    con, cur = connect(t)
+    try:
+        cur.execute(q, args)
         res = None
         if insert:
-            res = cur.fetchone()["id"] if PG else cur.lastrowid
+            res = cur.fetchone()["id"] if pg else cur.lastrowid
         elif fetch == "all":
             res = [dict(r) for r in cur.fetchall()]
         elif fetch == "one":
             r = cur.fetchone()
             res = dict(r) if r else None
+        if bump:
+            cur.execute("UPDATE meta SET value=value+1 WHERE key='version'")
         con.commit()
         return res
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         con.close()
 
 
-def init_db():
-    pk = "SERIAL PRIMARY KEY" if PG else "INTEGER PRIMARY KEY AUTOINCREMENT"
-    run(f"CREATE TABLE IF NOT EXISTS flows (id {pk}, name TEXT NOT NULL, url TEXT NOT NULL)")
-    run(f"CREATE TABLE IF NOT EXISTS domains (id {pk}, flow_id INTEGER NOT NULL, "
-        f"domain TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'backup')")
+def run(sql, args=(), fetch=None, insert=False):
+    """চালু Database-এ চালায়। বন্ধ থাকলে নিজে থেকে পরেরটায় চলে যায়।"""
+    write = not sql.lstrip().upper().startswith("SELECT")
+    tried = set()
+    while True:
+        t = get_active(exclude=tried)
+        if t is None:
+            raise RuntimeError("No database is reachable")
+        try:
+            if write:
+                with LOCK:
+                    res = _exec(t, sql, args, fetch, insert, True)
+                KICK.set()  # লেখার পর Background-এ বাকি Database-এ Copy হবে
+            else:
+                res = _exec(t, sql, args, fetch, insert, False)
+            return res
+        except Exception as e:
+            if not is_down(e):
+                raise
+            mark_down(t, e)
+            tried.add(t)
 
 
-init_db()
+# ---------- Snapshot (Backup Folder-এ JSON ফাইল) ----------
+def _snap_state(path):
+    with open(path, encoding="utf-8") as fh:
+        return normalize_state(json.load(fh))
+
+
+def normalize_state(d):
+    """Backup ফাইল যাচাই করে। ভুল হলে None।"""
+    try:
+        flows = [{"id": int(f["id"]), "name": str(f["name"]), "url": str(f.get("url") or "")}
+                 for f in d["flows"]]
+        domains = [{"id": int(x["id"]), "flow_id": int(x["flow_id"]), "domain": str(x["domain"]),
+                    "role": "primary" if x.get("role") == "primary" else "backup"}
+                   for x in d["domains"]]
+        return {"version": int(d.get("version", 0)), "flows": flows, "domains": domains}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def list_snapshots(limit=None):
+    try:
+        names = sorted((n for n in os.listdir(SNAP_DIR) if SNAP_RE.match(n)), reverse=True)
+    except OSError:
+        return []
+    out = []
+    for n in names[: limit or KEEP_SNAPSHOTS]:
+        p = os.path.join(SNAP_DIR, n)
+        try:
+            out.append({"name": n, "size": os.path.getsize(p),
+                        "time": datetime.fromtimestamp(os.path.getmtime(p), timezone.utc)
+                        .strftime("%Y-%m-%d %H:%M UTC")})
+        except OSError:
+            pass
+    return out
+
+
+def take_snapshot(st, force=False):
+    try:
+        sig = content_sig(st)
+        if S["snap_sig"] is None:  # প্রথমবার: সর্বশেষ Snapshot-এর সাথে মেলে কিনা দেখি
+            snaps = list_snapshots(1)
+            if snaps:
+                try:
+                    S["snap_sig"] = content_sig(_snap_state(os.path.join(SNAP_DIR, snaps[0]["name"])))
+                except Exception:
+                    S["snap_sig"] = ""
+        if not force:
+            if sig == S["snap_sig"]:
+                return None
+            if S["snap_time"] and time.time() - S["snap_time"] < SNAPSHOT_EVERY:
+                return None
+        os.makedirs(SNAP_DIR, exist_ok=True)
+        name = "macroflow-%s-v%d.json" % (datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S"), st["version"])
+        path = os.path.join(SNAP_DIR, name)
+        body = {"app": "macroflow-domain-manager", "saved_at": now(), "version": st["version"],
+                "flows": st["flows"], "domains": st["domains"]}
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(body, fh, ensure_ascii=False, indent=2)
+        os.replace(path + ".tmp", path)
+        S["snap_sig"], S["snap_time"] = sig, time.time()
+        for old in list_snapshots(10 ** 6)[KEEP_SNAPSHOTS:]:  # পুরনোগুলো মুছে ফেলা
+            try:
+                os.remove(os.path.join(SNAP_DIR, old["name"]))
+            except OSError:
+                pass
+        return name
+    except OSError:
+        return None
+
+
+# ---------- Sync: সব Database একই রাখা ----------
+def maintain():
+    """সব Database চেক করে; সবচেয়ে নতুনটা চালু ধরে বাকিগুলোয় Copy করে; Snapshot নেয়।"""
+    healthy = probe_all(TARGETS)
+    if not healthy:
+        S["active"], S["checked"] = None, now()
+        return
+    best_t = best_of(healthy)[0]
+    with LOCK:
+        try:
+            src = read_state(best_t)  # লেখার সাথে মিলাতে ঠিক এই মুহূর্তের Data
+        except Exception as e:
+            mark_down(best_t, e)
+            return
+        S["active"] = best_t
+        best_t.version, best_t.synced, best_t.last_sync = src["version"], True, now()
+        want = full_sig(src)
+        for t, st in healthy:
+            if t is best_t:
+                continue
+            if full_sig(st) == want:
+                t.synced, t.last_sync = True, now()
+                continue
+            try:
+                write_state(t, src)
+                t.version, t.synced, t.last_sync = src["version"], True, now()
+            except Exception as e:
+                t.synced, t.error = False, scrub(e)
+                if is_down(e):
+                    t.ok = False
+        S["checked"] = now()
+    take_snapshot(src)
+    gh_push(src)
+
+
+# ---------- GitHub Repo Folder-এ Backup ----------
+GH = {"sig": None, "last_push": None, "error": "", "time": 0}
+
+
+def gh_call(method, path, body=None):
+    req = urllib.request.Request(
+        "https://api.github.com/repos/%s%s" % (GH_REPO, path), method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": "Bearer " + GH_TOKEN, "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "MacroFlowDomainManager",
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode("utf-8") or "{}")
+
+
+def gh_get():
+    """GitHub-এর Backup ফাইল পড়ে: (state বা None, sha বা None)।"""
+    try:
+        r = gh_call("GET", "/contents/%s?ref=%s" % (quote(GH_PATH), quote(GH_BRANCH)))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, None
+        raise
+    return normalize_state(json.loads(base64.b64decode(r["content"]).decode("utf-8"))), r["sha"]
+
+
+def gh_ensure_branch():
+    try:
+        gh_call("GET", "/git/ref/heads/" + quote(GH_BRANCH))
+        return
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    default = gh_call("GET", "")["default_branch"]
+    sha = gh_call("GET", "/git/ref/heads/" + quote(default))["object"]["sha"]
+    gh_call("POST", "/git/refs", {"ref": "refs/heads/" + GH_BRANCH, "sha": sha})
+
+
+def gh_push(st, force=False):
+    """চালু Data GitHub Repo-র Folder-এ JSON ফাইল হিসেবে রাখে (বদলালে, নির্দিষ্ট বিরতি দিয়ে)।"""
+    if not GH_ON:
+        return
+    try:
+        sig = content_sig(st)
+        if sig == GH["sig"]:
+            return
+        if not force and GH["time"] and time.time() - GH["time"] < SNAPSHOT_EVERY:
+            return
+        gh_ensure_branch()
+        for attempt in range(2):
+            remote, sha = gh_get()
+            if remote is not None and content_sig(remote) == sig:
+                GH["sig"], GH["error"] = sig, ""
+                return
+            if remote is not None and remote["version"] > st["version"]:
+                GH["error"] = "GitHub copy is newer; not overwritten"
+                return
+            body = json.dumps({"app": "macroflow-domain-manager", "saved_at": now(), "version": st["version"],
+                               "flows": st["flows"], "domains": st["domains"]}, ensure_ascii=False, indent=2)
+            payload = {"message": "backup v%d" % st["version"], "branch": GH_BRANCH,
+                       "content": base64.b64encode(body.encode("utf-8")).decode("ascii")}
+            if sha:
+                payload["sha"] = sha
+            try:
+                gh_call("PUT", "/contents/" + quote(GH_PATH), payload)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code in (409, 422) and attempt == 0:
+                    continue
+                raise
+        GH["sig"], GH["time"], GH["last_push"], GH["error"] = sig, time.time(), now(), ""
+    except Exception as e:
+        GH["time"] = time.time()
+        GH["error"] = scrub(e)
+
+
+def load_seed():
+    """Repo Folder-এর ফাইল ও GitHub-এর কপির মধ্যে নতুনটা (ফাঁকা হলে None)।"""
+    cands = []
+    try:
+        cands.append(_snap_state(SEED_FILE))
+    except Exception:
+        pass
+    if GH_ON:
+        try:
+            cands.append(gh_get()[0])
+        except Exception as e:
+            GH["error"] = scrub(e)
+    cands = [c for c in cands if c and (c["flows"] or c["domains"])]
+    return max(cands, key=lambda c: c["version"]) if cands else None
+
+
+def seed_if_empty():
+    """সব Database একদম নতুন/ফাঁকা (কখনো লেখা হয়নি) হলে Repo-র Backup থেকে Data ফেরায়।"""
+    healthy = probe_all(TARGETS)
+    if not healthy or any(st["version"] or st["flows"] or st["domains"] for _, st in healthy):
+        return False
+    seed = load_seed()
+    if not seed:
+        return False
+    t = best_of(healthy)[0]
+    with LOCK:
+        seed["version"] = max(seed["version"], 1)
+        write_state(t, seed)
+    S["active"] = t
+    return True
+
+
+def worker():
+    while True:
+        KICK.wait(CHECK_EVERY)
+        KICK.clear()
+        try:
+            maintain()
+        except Exception:
+            pass
+
+
+_wlock, _wpid = threading.Lock(), [None]
+
+
+def ensure_worker():
+    """Background Thread (প্রতি Process-এ একবার)।"""
+    with _wlock:
+        if _wpid[0] != os.getpid():
+            _wpid[0] = os.getpid()
+            threading.Thread(target=worker, daemon=True).start()
+
+
+def dbs_info():
+    act = S["active"]
+    return {
+        "active": act.label if act else None,
+        "checked": S["checked"],
+        "backup_dir": BACKUP_DIR,
+        "targets": [{
+            "id": i, "label": t.label, "kind": t.kind, "where": t.where(),
+            "state": ("active" if t is act else "offline" if t.ok is False
+                      else "standby" if t.ok else "checking"),
+            "synced": t.synced, "version": t.version, "error": t.error, "last_sync": t.last_sync,
+        } for i, t in enumerate(TARGETS)],
+        "snapshots": list_snapshots(),
+        "github": {"enabled": GH_ON, "repo": GH_REPO, "branch": GH_BRANCH, "path": GH_PATH,
+                   "last_push": GH["last_push"], "error": GH["error"]},
+    }
+
+
+try:
+    seed_if_empty()  # সব ফাঁকা হলে Repo-র backup/ থেকে Data ফেরানো
+except Exception:
+    pass
+try:
+    maintain()  # চালুর সময় সব Database-এ Table বানানো ও প্রথম Sync
+except Exception:
+    pass
 
 
 # ---------- Password (ADMIN_PASSWORD সেট করলে চালু হবে) ----------
 @app.before_request
 def auth():
+    ensure_worker()
     if not PASSWORD:
         return
     a = request.authorization
@@ -126,7 +650,11 @@ def migrate_urls():
         run("UPDATE flows SET url='' WHERE id=?", (f["id"],))
 
 
-migrate_urls()
+try:
+    migrate_urls()
+except Exception:
+    pass
+ensure_worker()
 
 
 # ---------- API ----------
@@ -210,6 +738,74 @@ def status():
     return jsonify(domains={str(d["id"]): r for d, r in zip(ds, res)})
 
 
+# ---------- Backup / Database API ----------
+@app.errorhandler(RuntimeError)
+def no_db(e):
+    return jsonify(error="No database is reachable right now"), 503
+
+
+@app.get("/api/dbs")
+def api_dbs():
+    return jsonify(dbs_info())
+
+
+@app.post("/api/dbs/sync")
+def api_dbs_sync():
+    maintain()
+    return jsonify(dbs_info())
+
+
+@app.post("/api/backup/now")
+def api_backup_now():
+    t = get_active()
+    if t is None:
+        return err("No database is reachable")
+    st = read_state(t)
+    take_snapshot(st, force=True)
+    gh_push(st, force=True)
+    return jsonify(ok=True, github_error=GH["error"])
+
+
+@app.get("/api/backup/download")
+def api_backup_download():
+    t = get_active()
+    if t is None:
+        return err("No database is reachable")
+    st = read_state(t)
+    body = json.dumps({"app": "macroflow-domain-manager", "saved_at": now(), "version": st["version"],
+                       "flows": st["flows"], "domains": st["domains"]}, ensure_ascii=False, indent=2)
+    fn = "macroflow-backup-%s.json" % datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return Response(body, mimetype="application/json",
+                    headers={"Content-Disposition": 'attachment; filename="%s"' % fn})
+
+
+@app.post("/api/backup/restore")
+def api_backup_restore():
+    d = request.get_json(force=True, silent=True) or {}
+    name = d.get("file") or ""
+    if not SNAP_RE.match(name):
+        return err("Bad file name")
+    path = os.path.join(SNAP_DIR, name)
+    if not os.path.isfile(path):
+        return err("Snapshot not found")
+    try:
+        snap = _snap_state(path)
+    except Exception:
+        snap = None
+    if snap is None:
+        return err("Snapshot file is not valid")
+    t = get_active()
+    if t is None:
+        return err("No database is reachable")
+    with LOCK:
+        cur = read_state(t)
+        take_snapshot(cur, force=True)  # Restore-এর আগে এখনকার Data-ও রেখে দেয়
+        snap["version"] = cur["version"] + 1  # যাতে বাকি Database-ও এটাকেই নতুন ধরে
+        write_state(t, snap)
+    KICK.set()
+    return jsonify(ok=True)
+
+
 # ---------- Frontend ----------
 PAGE = r"""<!doctype html>
 <html lang="en"><head>
@@ -258,6 +854,8 @@ input,select{display:block;width:100%;margin-top:5px;padding:11px;font-size:16px
 .dom.isrun{border-color:#9fd5b1;background:#f6fcf8}
 .dom .row{margin-top:10px}
 .dom .sp{flex:1}
+.dbrow{border-top:1px solid #eef0f3;padding:10px 0}.dbrow.first{border-top:0}
+.snap{padding:6px 0;font-size:13px;word-break:break-all}.snap .sp{flex:1}.muted{color:#6b7280}
 </style></head>
 <body><div class="wrap" id="app"></div>
 
@@ -275,7 +873,7 @@ input,select{display:block;width:100%;margin-top:5px;padding:11px;font-size:16px
 
 <script>
 const $ = s => document.querySelector(s);
-let flows = [], status = {flows:{}, domains:{}}, busy = false;
+let flows = [], status = {flows:{}, domains:{}}, busy = false, dbs = null, snapOpen = false;
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const full = u => /^https?:\/\//i.test(u) ? u : 'https://' + u;
@@ -326,6 +924,7 @@ async function load(){
 async function checkStatus(){
   if(busy) return;
   busy = true; render();
+  try{ dbs = await api('dbs'); render(); }catch(e){}
   try{ status = await api('status'); }catch(e){}
   busy = false; render();
 }
@@ -363,14 +962,59 @@ function card(f){
     <div class="sub">${on}/${f.domains.length} domains online</div></a>`;
 }
 
+const fmtSize = n => n > 1024 ? (n / 1024).toFixed(1) + ' KB' : n + ' B';
+
+function dbPanel(){
+  if(!dbs) return '';
+  const P = {active:['up','Active'], standby:['sb','Standby'], offline:['down','Offline'], checking:['checking','Checking']};
+  const rows = dbs.targets.map((t, i) => {
+    const p = P[t.state] || P.checking;
+    const note = t.state === 'offline' ? (t.error || 'Not reachable')
+      : (t.state === 'standby' && t.synced === false) ? 'Not in sync yet'
+      : 'v' + t.version + (t.last_sync ? ' · synced ' + t.last_sync : '');
+    return `<div class="dbrow ${i ? '' : 'first'}"><div class="top"><span class="name">${esc(t.label)}</span><span class="pill ${p[0]}">${p[1]}</span></div>
+      <div class="sub">${esc(t.where)}</div><div class="sub ${t.state === 'offline' ? 'bad' : ''}">${esc(note)}</div></div>`;
+  }).join('');
+  const snaps = dbs.snapshots.length
+    ? dbs.snapshots.map(s => `<div class="row snap"><span class="sp">${esc(s.name)} <span class="muted">· ${fmtSize(s.size)} · ${esc(s.time)}</span></span><button class="btn sm" data-restore="${esc(s.name)}">Restore</button></div>`).join('')
+    : '<p class="empty" style="padding:8px 0">No snapshots yet.</p>';
+  const g = dbs.github || {};
+  const gh = g.enabled
+    ? `<div class="sub ${g.error ? 'bad' : ''}">GitHub: ${esc(g.repo)} · ${esc(g.branch)}/${esc(g.path)} · ${esc(g.error || (g.last_push ? 'pushed ' + g.last_push : 'waiting for first push'))}</div>`
+    : '<div class="sub">GitHub backup: off (set GITHUB_TOKEN and GITHUB_REPO)</div>';
+  const act = dbs.active ? `<span class="pill up">Using: ${esc(dbs.active)}</span>` : '<span class="pill down">No database</span>';
+  return `<div class="card" style="margin-top:18px">
+    <div class="top"><span class="name">Databases</span>${act}</div>
+    <div class="sub">Backup folder: ${esc(dbs.backup_dir)}</div>${gh}
+    <div style="margin-top:6px">${rows}</div>
+    <div class="row" style="margin-top:6px">
+      <button class="btn sm" id="dbSync">Sync now</button>
+      <button class="btn sm" id="dbBackup">Backup now</button>
+      <a class="btn sm" style="text-decoration:none" href="/api/backup/download">Download</a></div>
+    <details id="snapBox" style="margin-top:12px" ${snapOpen ? 'open' : ''}><summary class="sub" style="cursor:pointer">Snapshots (${dbs.snapshots.length})</summary>${snaps}</details></div>`;
+}
+
+function bindDb(){
+  const act = async fn => { try{ await fn(); dbs = await api('dbs'); }catch(e){ alert(e.message); } render(); };
+  const s = $('#dbSync'); if(s) s.onclick = () => act(() => api('dbs/sync', 'POST'));
+  const b = $('#dbBackup'); if(b) b.onclick = () => act(() => api('backup/now', 'POST'));
+  const det = $('#snapBox'); if(det) det.ontoggle = () => { snapOpen = det.open; };
+  document.querySelectorAll('[data-restore]').forEach(x => x.onclick = () => {
+    if(confirm('Restore ' + x.dataset.restore + '?\nThe current data is saved as a snapshot first.'))
+      act(async () => { await api('backup/restore', 'POST', {file: x.dataset.restore}); await load(); });
+  });
+}
+
 function renderHome(){
   $('#app').innerHTML = `
   <header><h1>MacroFlow</h1>
     <div class="row"><button class="btn" id="refresh">${busy ? '…' : '↻'}</button>
     <button class="btn pri" id="addFlow">+ Add</button></div></header>
-  ${flows.length ? flows.map(card).join('') : '<p class="empty">No MacroFlow yet. Tap “+ Add”.</p>'}`;
+  ${flows.length ? flows.map(card).join('') : '<p class="empty">No MacroFlow yet. Tap “+ Add”.</p>'}
+  ${dbPanel()}`;
   $('#refresh').onclick = checkStatus;
   $('#addFlow').onclick = () => openForm('Add MacroFlow', FLOW_FIELDS, {}, async d => { await api('flows','POST',d); await load(); });
+  bindDb();
 }
 
 function domRow(d){
