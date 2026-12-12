@@ -89,6 +89,8 @@ class Target:
         self.last_sync = None
 
     def where(self):
+        if self.kind == "github":
+            return "GitHub repo · %s · %s/%s" % (GH_REPO, GH_BRANCH, GH_PATH)
         if self.kind == "pg":
             u = urlparse(self.dsn)
             return "Postgres · %s%s" % (u.hostname or "?", u.path or "")
@@ -124,6 +126,8 @@ def build_targets():
         add("Backup %d" % n, os.environ.get("DATABASE_URL_%d" % i, ""))
         n += 1
     add("Folder", os.path.join(BACKUP_DIR, "macroflow-backup.db"))
+    if GH_ON:
+        ts.append(Target("GitHub", "github", GH_REPO + "/" + GH_PATH))
     return ts
 
 
@@ -148,6 +152,9 @@ def connect(t):
 
 
 def ensure_schema(t):
+    if t.kind == "github":
+        gh_ensure_branch()
+        return
     pk = "SERIAL PRIMARY KEY" if t.kind == "pg" else "INTEGER PRIMARY KEY AUTOINCREMENT"
     con, cur = connect(t)
     try:
@@ -163,6 +170,9 @@ def ensure_schema(t):
 
 
 def read_state(t):
+    if t.kind == "github":
+        st = gh_get()[0]
+        return st or {"version": 0, "flows": [], "domains": []}
     con, cur = connect(t)
     try:
         cur.execute("SELECT id,name,url FROM flows ORDER BY id")
@@ -177,6 +187,9 @@ def read_state(t):
 
 
 def write_state(t, st):
+    if t.kind == "github":
+        gh_write(st)
+        return
     """একটা Database-এর পুরো Data বদলে st বসায় (এক Transaction-এ)। Table ছোট, তাই সহজ ও নিরাপদ।"""
     q = (lambda s: s.replace("?", "%s")) if t.kind == "pg" else (lambda s: s)
     con, cur = connect(t)
@@ -252,7 +265,7 @@ def get_active(exclude=()):
     t = S["active"]
     if t is not None and t not in exclude:
         return t
-    healthy = probe_all([x for x in TARGETS if x not in exclude])  # Failover
+    healthy = probe_all([x for x in TARGETS if x not in exclude and x.kind != "github"])  # Failover
     if not healthy:
         return None
     t = best_of(healthy)[0]
@@ -386,9 +399,11 @@ def take_snapshot(st, force=False):
 
 # ---------- Sync: সব Database একই রাখা ----------
 def maintain():
-    """সব Database চেক করে; সবচেয়ে নতুনটা চালু ধরে বাকিগুলোয় Copy করে; Snapshot নেয়।"""
+    """সব Database (GitHub সহ) চেক করে; সবচেয়ে নতুনটাকে উৎস ধরে বাকিগুলোয় Copy করে।
+    অ্যাপ চলে চালু SQL Database-এ; GitHub-এ নতুন হলে আগে সেখান থেকে ওগুলো ভরে নেয়।"""
     healthy = probe_all(TARGETS)
-    if not healthy:
+    sql = [x for x in healthy if x[0].kind != "github"]
+    if not sql:
         S["active"], S["checked"] = None, now()
         return
     best_t = best_of(healthy)[0]
@@ -398,7 +413,7 @@ def maintain():
         except Exception as e:
             mark_down(best_t, e)
             return
-        S["active"] = best_t
+        S["active"] = best_t if best_t.kind != "github" else best_of(sql)[0]
         best_t.version, best_t.synced, best_t.last_sync = src["version"], True, now()
         want = full_sig(src)
         for t, st in healthy:
@@ -407,16 +422,20 @@ def maintain():
             if full_sig(st) == want:
                 t.synced, t.last_sync = True, now()
                 continue
+            if t.kind == "github" and GH["time"] and time.time() - GH["time"] < SNAPSHOT_EVERY:
+                t.synced = False  # প্রতিটা বদলে Commit না করে নির্দিষ্ট বিরতিতে Push
+                continue
             try:
                 write_state(t, src)
                 t.version, t.synced, t.last_sync = src["version"], True, now()
             except Exception as e:
                 t.synced, t.error = False, scrub(e)
+                if t.kind == "github":
+                    GH["error"] = t.error
                 if is_down(e):
                     t.ok = False
         S["checked"] = now()
     take_snapshot(src)
-    gh_push(src)
 
 
 # ---------- GitHub Repo Folder-এ Backup ----------
@@ -457,42 +476,25 @@ def gh_ensure_branch():
     gh_call("POST", "/git/refs", {"ref": "refs/heads/" + GH_BRANCH, "sha": sha})
 
 
-def gh_push(st, force=False):
-    """চালু Data GitHub Repo-র Folder-এ JSON ফাইল হিসেবে রাখে (বদলালে, নির্দিষ্ট বিরতি দিয়ে)।"""
-    if not GH_ON:
-        return
-    try:
-        sig = content_sig(st)
-        if sig == GH["sig"]:
-            return
-        if not force and GH["time"] and time.time() - GH["time"] < SNAPSHOT_EVERY:
-            return
-        gh_ensure_branch()
-        for attempt in range(2):
-            remote, sha = gh_get()
-            if remote is not None and content_sig(remote) == sig:
-                GH["sig"], GH["error"] = sig, ""
-                return
-            if remote is not None and remote["version"] > st["version"]:
-                GH["error"] = "GitHub copy is newer; not overwritten"
-                return
-            body = json.dumps({"app": "macroflow-domain-manager", "saved_at": now(), "version": st["version"],
-                               "flows": st["flows"], "domains": st["domains"]}, ensure_ascii=False, indent=2)
-            payload = {"message": "backup v%d" % st["version"], "branch": GH_BRANCH,
-                       "content": base64.b64encode(body.encode("utf-8")).decode("ascii")}
-            if sha:
-                payload["sha"] = sha
-            try:
-                gh_call("PUT", "/contents/" + quote(GH_PATH), payload)
-                break
-            except urllib.error.HTTPError as e:
-                if e.code in (409, 422) and attempt == 0:
-                    continue
-                raise
-        GH["sig"], GH["time"], GH["last_push"], GH["error"] = sig, time.time(), now(), ""
-    except Exception as e:
-        GH["time"] = time.time()
-        GH["error"] = scrub(e)
+def gh_write(st):
+    """পুরো Data GitHub Repo-র ফাইলে লেখে (JSON)।"""
+    gh_ensure_branch()
+    for attempt in range(2):
+        sha = gh_get()[1]
+        body = json.dumps({"app": "macroflow-domain-manager", "saved_at": now(), "version": st["version"],
+                           "flows": st["flows"], "domains": st["domains"]}, ensure_ascii=False, indent=2)
+        payload = {"message": "backup v%d" % st["version"], "branch": GH_BRANCH,
+                   "content": base64.b64encode(body.encode("utf-8")).decode("ascii")}
+        if sha:
+            payload["sha"] = sha
+        try:
+            gh_call("PUT", "/contents/" + quote(GH_PATH), payload)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (409, 422) and attempt == 0:
+                continue
+            raise
+    GH["time"], GH["last_push"], GH["error"] = time.time(), now(), ""
 
 
 def load_seed():
@@ -519,7 +521,10 @@ def seed_if_empty():
     seed = load_seed()
     if not seed:
         return False
-    t = best_of(healthy)[0]
+    sql = [x for x in healthy if x[0].kind != "github"]
+    if not sql:
+        return False
+    t = best_of(sql)[0]
     with LOCK:
         seed["version"] = max(seed["version"], 1)
         write_state(t, seed)
@@ -762,7 +767,13 @@ def api_backup_now():
         return err("No database is reachable")
     st = read_state(t)
     take_snapshot(st, force=True)
-    gh_push(st, force=True)
+    if GH_ON:
+        try:
+            remote = gh_get()[0]
+            if remote is None or content_sig(remote) != content_sig(st):
+                gh_write(st)
+        except Exception as e:
+            GH["error"] = scrub(e)
     return jsonify(ok=True, github_error=GH["error"])
 
 
